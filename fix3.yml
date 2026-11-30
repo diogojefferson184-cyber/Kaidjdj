@@ -1,0 +1,254 @@
+name: nanovgfix3
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.5.1
+      - name: Criar projeto
+        run: |
+          set -e
+          mkdir -p proj && cd proj
+          cat > 'build.gradle' <<'NVFIX_EOF'
+          plugins { id 'fabric-loom' version '1.17.13' }
+
+          version = project.mod_version
+          group = project.maven_group
+          base { archivesName = project.archives_base_name }
+          repositories { mavenCentral() }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings loom.officialMojangMappings()
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+          }
+
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") { expand "version": project.version }
+          }
+
+          java { toolchain.languageVersion = JavaLanguageVersion.of(21) }
+          tasks.withType(JavaCompile).configureEach {
+              options.encoding = 'UTF-8'
+              options.release = 21
+          }
+          NVFIX_EOF
+          cat > 'gradle.properties' <<'NVFIX_EOF'
+          org.gradle.jvmargs=-Xmx3G
+          minecraft_version=1.21.11
+          loader_version=0.19.5
+          mod_version=1.0.2
+          maven_group=com.example.nanovgfix
+          archives_base_name=nanovgfix
+          NVFIX_EOF
+          cat > 'settings.gradle' <<'NVFIX_EOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'nanovgfix'
+          NVFIX_EOF
+          mkdir -p 'src/main/java/com/example/nanovgfix'
+          cat > 'src/main/java/com/example/nanovgfix/Fix.java' <<'NVFIX_EOF'
+          package com.example.nanovgfix;
+
+          import net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint;
+
+          import java.io.File;
+          import java.io.InputStream;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.nio.file.Paths;
+          import java.nio.file.StandardCopyOption;
+
+          public class Fix implements PreLaunchEntrypoint {
+              private static final String[] LIBS = {"ld-linux-aarch64.so.1", "libc.so.6", "libm.so.6"};
+
+              @Override
+              public void onPreLaunch() {
+                  try {
+                      String arch = System.getProperty("os.arch", "").toLowerCase();
+                      boolean android = new File("/system/build.prop").exists() || new File("/system/bin/app_process64").exists();
+                      if (!android || !(arch.contains("aarch64") || arch.contains("arm64"))) {
+                          log("nao e Android arm64, nada a fazer");
+                          return;
+                      }
+                      Path dir = Paths.get(System.getProperty("java.io.tmpdir", "/data/local/tmp"), "nanovgfix");
+                      Files.createDirectories(dir);
+                      for (String name : LIBS) {
+                          Path p = dir.resolve(name);
+                          try (InputStream in = Fix.class.getResourceAsStream("/natives/" + name)) {
+                              if (in == null) {
+                                  log("faltando no jar: " + name);
+                                  continue;
+                              }
+                              Files.copy(in, p, StandardCopyOption.REPLACE_EXISTING);
+                          }
+                          p.toFile().setReadable(true, false);
+                          p.toFile().setExecutable(true, false);
+                          System.load(p.toAbsolutePath().toString());
+                          log("carregada " + name);
+                      }
+                  } catch (Throwable t) {
+                      log("erro: " + t);
+                  }
+              }
+
+              private static void log(String s) {
+                  System.out.println("[nanovgfix] " + s);
+              }
+          }
+          NVFIX_EOF
+          mkdir -p 'src/main/resources'
+          cat > 'src/main/resources/fabric.mod.json' <<'NVFIX_EOF'
+          {
+            "schemaVersion": 1,
+            "id": "nanovgfix",
+            "version": "${version}",
+            "name": "NanoVG Android Fix",
+            "description": "Carrega bibliotecas de compatibilidade (libm.so.6, libc.so.6) pra liblwjgl_nanovg.so funcionar no Android.",
+            "license": "MIT",
+            "environment": "client",
+            "entrypoints": { "preLaunch": [ "com.example.nanovgfix.Fix" ] },
+            "depends": { "fabricloader": ">=0.19.0", "java": ">=21" }
+          }
+          NVFIX_EOF
+      - name: Compilar bibliotecas de compatibilidade (arm64)
+        working-directory: proj
+        run: |
+          set -e
+          mkdir -p src/main/resources/natives
+          cd src/main/resources/natives
+          cat > empty.c <<'CEOF'
+          int nanovgfix_stub;
+          CEOF
+          cat > stubs.c <<'CEOF'
+          #include <stddef.h>
+          #include <stdarg.h>
+          #include <dlfcn.h>
+
+          extern int vprintf(const char*, va_list);
+          extern int vsscanf(const char*, const char*, va_list);
+
+          static void* sym_from(void** h, const char* lib, const char* name) {
+              if (!*h) *h = dlopen(lib, RTLD_NOW);
+              return *h ? dlsym(*h, name) : 0;
+          }
+
+          #ifdef STUB_LIBC
+          static void* hc;
+          #define LC(name) sym_from(&hc, "libc.so", name)
+          #define W(ret, name, params, args) \
+              ret name params { static ret (*f) params; if (!f) f = (ret (*) params) LC(#name); return f args; }
+
+          unsigned long __stack_chk_guard = 0x595e9fbd94fda766UL;
+
+          W(void*, memcpy, (void* d, const void* s, size_t n), (d, s, n))
+          W(void*, memmove, (void* d, const void* s, size_t n), (d, s, n))
+          W(void*, memset, (void* d, int c, size_t n), (d, c, n))
+          W(size_t, strlen, (const char* s), (s))
+          W(int, strcmp, (const char* a, const char* b), (a, b))
+          W(int, strncmp, (const char* a, const char* b, size_t n), (a, b, n))
+          W(char*, strncpy, (char* d, const char* s, size_t n), (d, s, n))
+          W(char*, strchr, (const char* s, int c), (s, c))
+          W(char*, strstr, (const char* a, const char* b), (a, b))
+          W(long, strtol, (const char* s, char** e, int b), (s, e, b))
+          W(long long, strtoll, (const char* s, char** e, int b), (s, e, b))
+          W(int, fclose, (void* f_), (f_))
+          W(size_t, fread, (void* p, size_t s, size_t n, void* f_), (p, s, n, f_))
+          W(int, fseek, (void* f_, long o, int w), (f_, o, w))
+          W(long, ftell, (void* f_), (f_))
+          W(int, feof, (void* f_), (f_))
+          W(int, ferror, (void* f_), (f_))
+          W(int, fgetc, (void* f_), (f_))
+          W(int, ungetc, (int c, void* f_), (c, f_))
+
+          void* fopen64(const char* p, const char* m) {
+              static void* (*f)(const char*, const char*);
+              if (!f) f = (void* (*)(const char*, const char*)) LC("fopen");
+              return f(p, m);
+          }
+          int printf(const char* fmt, ...) {
+              va_list a; va_start(a, fmt);
+              int r = vprintf(fmt, a);
+              va_end(a);
+              return r;
+          }
+          int sscanf(const char* s, const char* fmt, ...) {
+              va_list a; va_start(a, fmt);
+              int r = vsscanf(s, fmt, a);
+              va_end(a);
+              return r;
+          }
+          void qsort(void* b, size_t n, size_t sz, int (*cmp)(const void*, const void*)) {
+              static void (*f)(void*, size_t, size_t, int (*)(const void*, const void*));
+              if (!f) f = (void (*)(void*, size_t, size_t, int (*)(const void*, const void*))) LC("qsort");
+              f(b, n, sz, cmp);
+          }
+          void __cxa_finalize(void* d) {
+              static void (*f)(void*);
+              if (!f) f = (void (*)(void*)) LC("__cxa_finalize");
+              if (f) f(d);
+          }
+          void __stack_chk_fail(void) {
+              static void (*f)(void);
+              if (!f) f = (void (*)(void)) LC("__stack_chk_fail");
+              if (f) f();
+              for (;;) {}
+          }
+          #endif
+
+          #ifdef STUB_LIBM
+          static void* hm;
+          #define LM(name) sym_from(&hm, "libm.so", name)
+          #define W(ret, name, params, args) \
+              ret name params { static ret (*f) params; if (!f) f = (ret (*) params) LM(#name); return f args; }
+
+          W(float, acosf, (float x), (x))
+          W(float, atan2f, (float y, float x), (y, x))
+          W(float, cosf, (float x), (x))
+          W(float, expf, (float x), (x))
+          W(float, fmodf, (float x, float y), (x, y))
+          W(double, ldexp, (double x, int e), (x, e))
+          W(double, pow, (double x, double y), (x, y))
+          W(float, sinf, (float x), (x))
+          W(double, sqrt, (double x), (x))
+          W(float, sqrtf, (float x), (x))
+          W(float, tanf, (float x), (x))
+          void sincosf(float x, float* s, float* c) {
+              static void (*f)(float, float*, float*);
+              if (!f) f = (void (*)(float, float*, float*)) LM("sincosf");
+              f(x, s, c);
+          }
+          #endif
+          CEOF
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$ANDROID_NDK_ROOT}}"
+          CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+          if [ ! -x "$CC" ]; then echo "NDK nao encontrado em: $NDK"; exit 1; fi
+          F="-shared -fPIC -fno-builtin -fno-stack-protector -O1"
+          $CC $F -DSTUB_LIBM stubs.c -o libm.so.6 -Wl,-soname,libm.so.6 -Wl,--no-as-needed -ldl -lm
+          $CC $F -DSTUB_LIBC stubs.c -o libc.so.6 -Wl,-soname,libc.so.6 -Wl,--no-as-needed -ldl -lc
+          $CC $F empty.c -o ld-linux-aarch64.so.1 -Wl,-soname,ld-linux-aarch64.so.1
+          rm -f empty.c stubs.c
+          ls -l
+          for n in *; do readelf -d $n | grep -E "SONAME|NEEDED" || true; done
+          readelf --dyn-syms libc.so.6 | grep -E "__stack_chk_guard|memcpy|fopen64"
+      - name: Compilar mod
+        working-directory: proj
+        run: gradle build --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nanovgfix3
+          path: proj/build/libs/nanovgfix-*.jar
